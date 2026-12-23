@@ -41,13 +41,16 @@ because it counts the limits in its own memory.
 
 The same steps are on the dashboard:
 
-1. **Inference → Start inference:** under **Who can use it**, choose **People with an API key** and type the name they will use, for example `helpdesk`.
+1. **Inference → Start inference:** under **How will you use it?**, choose **Share with API keys** and type the name they will use, for example `helpdesk`.
 2. **API access → Add person:** give a name, and change the limits if you need to. Copy the key now, because it is shown once.
 3. **API access → Start gateway**, in the bar at the top: this gateway answers only programs on the machine it runs on, so you can try the model
    before anyone else uses it. To open it to others, use the command in step 4 above.
 
 To use the API from your laptop, run the command that `bhaskera-dashboard ray --info` prints. It opens the dashboard and the API together,
-so your programs can use `http://localhost:8443/v1`. The gateway has to run on the same login node as the dashboard.
+so your programs can use `http://localhost:8443/v1`. The gateway may run on any login node.
+
+Several people can share one cluster account. They all run the same command and get the same dashboard, which stays open when the person who
+started it leaves. It stops after 30 minutes without use, or with `bhaskera-dashboard ray --stop`. Give each person their own API key.
 
 Select a person to change their limits, switch them off, or create, replace and revoke their keys. The page also shows which
 servers are answering, how much each person has used, example code for connecting, and recent changes.
