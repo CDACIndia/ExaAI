@@ -257,8 +257,8 @@ class Hub:
 
     def index_html(self) -> str:
         if self.state_provider is not None:
-            from .hub_ui import INDEX_HTML
-            return INDEX_HTML.replace("var PROXY=false;", "var PROXY=true;") if self.proxy_token else INDEX_HTML
+            from .hub_ui import INDEX_HTML, PORTAL_HTML
+            return PORTAL_HTML if self.proxy_token else INDEX_HTML
         rows = []
         for l in self.links():
             rows.append(
@@ -286,7 +286,7 @@ def _query_args(query: str) -> dict:
     return dict(part.split("=", 1) for part in query.split("&") if "=" in part)
 
 
-# The page's sections, which it shows at their own address (/training, /models ...). Keep in step with XSLUG in hub_ui.
+# The page's sections, which it shows at their own address (/training, /models ...). Keep in step with XSLUG in page/index.html.
 PAGE_PATHS = frozenset("/" + p for p in ("home", "jobs", "datasets", "models", "training", "evaluation", "inference", "access", "cluster", "mlflow"))
 
 
