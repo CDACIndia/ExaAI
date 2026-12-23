@@ -54,6 +54,45 @@ def available(env: Optional[dict] = None) -> bool:
     return vllm_python(env) is not None
 
 
+def model_problem(model: str, env: Optional[dict] = None) -> Optional[str]:
+    """A sentence when the installed vLLM cannot run this model, else None (also when that cannot be told). Reads files only: importing vLLM takes a minute.
+    vLLM runs the models in its own list, and others through transformers when their code allows it (``_supports_attention_backend``)."""
+    python = vllm_python(env)
+    try:
+        config = json.loads((Path(model) / "config.json").read_text())
+        arch = config["architectures"][0]
+        packages = next(iter((Path(python).parent.parent / "lib").glob("python3*/site-packages")))
+        listed = (packages / "vllm/model_executor/models/registry.py").read_text()
+    except (OSError, ValueError, KeyError, IndexError, TypeError, StopIteration):
+        return None
+    if f'"{arch}"' in listed:
+        return None
+    says = f"the installed vLLM does not support this model ({arch})"
+    own = (config.get("auto_map") or {}).get("AutoModel")
+    try:
+        if own:
+            module, cls = str(own).split("--")[-1].rsplit(".", 1)
+            return None if _allows_vllm((Path(model) / f"{module}.py").read_text(), cls) else says
+        return None if f'"{arch}"' in (packages / "transformers/models/auto/modeling_auto.py").read_text() else says
+    except (OSError, ValueError, SyntaxError):
+        return None
+
+
+def _allows_vllm(code: str, cls: str) -> bool:
+    """False only when the class and all its parents in this file leave ``_supports_attention_backend`` off, up to transformers' PreTrainedModel."""
+    import ast
+    classes = {n.name: n for n in ast.parse(code).body if isinstance(n, ast.ClassDef)}
+    while cls != "PreTrainedModel":
+        node = classes.get(cls)
+        if node is None or not node.bases or not isinstance(node.bases[0], ast.Name):
+            return True                                   # its parent is elsewhere: cannot tell
+        for line in node.body:
+            if isinstance(line, ast.Assign) and getattr(line.targets[0], "id", "") == "_supports_attention_backend":
+                return bool(getattr(line.value, "value", True))
+        cls = node.bases[0].id
+    return False
+
+
 def install_hint() -> str:
     return ("vLLM is not installed for ExaAI. On a login node with internet run slurm/install-vllm.sh (it creates $BHASKERA_HOME/vllm, "
             "or set BHASKERA_VLLM_HOME), or point BHASKERA_VLLM_PYTHON at a Python that has vllm. Without it, use --engine transformers.")
@@ -68,7 +107,7 @@ def adapter_rank(adapter: str) -> int:
 
 def adapter_mismatch(model: str, adapter: Optional[str]) -> Optional[str]:
     """A sentence when the LoRA adapter was not trained for this model (its input width differs from the model's hidden size), else None. vLLM does not check
-    this (it answers with a garbled adapter) and SGLang crashes its whole server on the first tuned request, so it is checked before anything is started."""
+    this (it answers with a garbled adapter), so it is checked before anything is started."""
     if not adapter:
         return None
     try:
@@ -137,10 +176,9 @@ def build_command(python: str, model: str, adapter: Optional[str], port: int, *,
 class VllmHost:
     """The part of ``ModelHost`` the chat server needs, answered by a vLLM server: ``generate(req)`` yields the pieces of one answer."""
 
-    def __init__(self, backend: str, has_adapter: bool, opener: Callable = urllib.request.urlopen, timeout: float = 600, tuned_model: str = TUNED_NAME,
+    def __init__(self, backend: str, has_adapter: bool, opener: Callable = urllib.request.urlopen, timeout: float = 600,
                  media: Optional[list] = None):
         self.backend, self.has_adapter, self._open, self.timeout = backend.rstrip("/"), has_adapter, opener, timeout
-        self.tuned_model = tuned_model                 # the model name that asks for the tuned answer (vLLM: tuned; SGLang: base:tuned)
         self.media: list[str] = list(media or [])     # image / video / audio: passed on as data URLs; empty: text only
 
     openai = False                                     # True in shared mode: requests from the gateway go to vLLM as they are (openai_api.py)
@@ -152,7 +190,7 @@ class VllmHost:
         host, _, port = self.backend.split("://", 1)[1].partition(":")
         conn = http.client.HTTPConnection(host, int(port), timeout=self.timeout)
         try:
-            conn.request("POST", "/v1/chat/completions", json.dumps({**request, "model": self.tuned_model if self.has_adapter else BASE_NAME}),
+            conn.request("POST", "/v1/chat/completions", json.dumps({**request, "model": TUNED_NAME if self.has_adapter else BASE_NAME}),
                          {"Content-Type": "application/json"})
             return conn, conn.getresponse()
         except BaseException:
@@ -187,7 +225,7 @@ class VllmHost:
 
     def body(self, req: dict) -> dict:
         tuned = bool(req["use_adapter"]) and self.has_adapter
-        body = {"model": self.tuned_model if tuned else BASE_NAME, "messages": [{"role": m["role"], "content": self._content(m["content"])} for m in req["messages"]],
+        body = {"model": TUNED_NAME if tuned else BASE_NAME, "messages": [{"role": m["role"], "content": self._content(m["content"])} for m in req["messages"]],
                 "max_tokens": req["max_tokens"], "temperature": req["temperature"], "top_p": req["top_p"], "stream": True}
         if "thinking" in req:
             body["chat_template_kwargs"] = {"enable_thinking": bool(req["thinking"])}

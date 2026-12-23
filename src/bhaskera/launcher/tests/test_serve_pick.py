@@ -1,4 +1,4 @@
-"""The serving engine choice (Ray Serve / vLLM / SGLang), the SGLang command and the multi-node arguments."""
+"""The serving engine choice (Ray Serve / vLLM) and the multi-node arguments."""
 from __future__ import annotations
 
 import json
@@ -6,9 +6,9 @@ import shlex
 
 import pytest
 
-from bhaskera.launcher import recommend, serve_pick, serve_sglang, serve_vllm
+from bhaskera.launcher import recommend, serve_pick, serve_vllm
 
-ALL = {"ray": True, "transformers": True, "vllm": True, "sglang": True}
+ALL = {"ray": True, "transformers": True, "vllm": True}
 
 
 def m(params, layers=40, kv=8, hd=128, **kw):
@@ -25,19 +25,16 @@ def test_multimodal_always_ray():
     assert r["engine"] == "ray" and "Ray Serve is the default" in r["why"][0]
 
 
-def test_long_conversation_or_many_users_go_to_vllm_and_sglang_for_shared_prefixes():
+def test_long_conversation_or_many_users_go_to_vllm():
     long = serve_pick.pick(m(14), 64_000, 1, have=ALL)
     assert long["engine"] == "vllm" and "key/value cache" in " ".join(long["why"])
     many = serve_pick.pick(m(14), 2048, 40, have=ALL)
     assert many["engine"] == "vllm" and "continuous batching" in " ".join(many["why"])
-    assert serve_pick.pick(m(14), 64_000, 1, shared_prefix=True, have=ALL)["engine"] == "sglang"
-    assert serve_pick.pick(m(14), 64_000, 1, have={**ALL, "vllm": False})["engine"] == "sglang"
 
 
-def test_a_model_too_big_for_one_node_is_split_over_nodes_by_vllm_or_sglang():
+def test_a_model_too_big_for_one_node_is_split_over_nodes_by_vllm():
     r = serve_pick.pick(m(235, layers=94, kv=4), 8192, 1, gpus_per_node=2, gpu_mem_gb=80, have=ALL)
     assert r["engine"] == "vllm" and r["nodes"] >= 4 and r["tensor_parallel"] == 2 and r["pipeline_parallel"] == r["nodes"]
-    assert serve_pick.pick(m(235), 8192, 1, shared_prefix=True, have=ALL)["engine"] == "sglang"
     one_node = serve_pick.pick(m(70), 4096, 1, gpus_per_node=2, gpu_mem_gb=80, have=ALL)           # 140 GB over 2 x 70 GB usable
     assert one_node["nodes"] == 2 and one_node["engine"] == "vllm"
     capped = serve_pick.pick(m(700), 4096, 1, max_nodes=4, have=ALL)
@@ -50,9 +47,9 @@ def test_gpus_of_one_node_for_a_model_that_needs_a_few():
 
 
 def test_falls_back_to_what_is_installed_and_says_so():
-    r = serve_pick.pick(m(14), 64_000, 1, have={"ray": True, "transformers": True, "vllm": False, "sglang": False})
+    r = serve_pick.pick(m(14), 64_000, 1, have={"ray": True, "transformers": True, "vllm": False})
     assert r["engine"] == "ray" and r["fallback_from"] == "vllm" and any("install-vllm.sh" in w for w in r["warnings"])
-    big = serve_pick.pick(m(235), 4096, 1, have={"ray": True, "transformers": True, "vllm": False, "sglang": False})
+    big = serve_pick.pick(m(235), 4096, 1, have={"ray": True, "transformers": True, "vllm": False})
     assert big["fallback_from"] == "vllm" and any("no engine here can serve this" in w for w in big["warnings"])
 
 
@@ -71,8 +68,16 @@ def test_cli_and_recommend_serve(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.startswith("serve with") and "key/value cache" in out
     assert recommend.main([str(model), "--serve", "--context", "2048", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["engine"] in ("ray", "vllm", "sglang")
+    assert json.loads(capsys.readouterr().out)["engine"] in ("ray", "vllm")
     assert serve_pick.main(["my-model"]) == 1
+
+
+def test_the_engines_are_ray_vllm_and_transformers(capsys):
+    from bhaskera.launcher import serve
+    assert set(serve_pick.installed()) == {"ray", "transformers", "vllm"}
+    with pytest.raises(SystemExit):
+        serve.main(["--model", "/m", "--engine", "other"])
+    assert "invalid choice" in capsys.readouterr().err
 
 
 def test_resolve_replaces_engine_auto_for_submit_sh(tmp_path, monkeypatch):
@@ -90,50 +95,17 @@ def test_resolve_replaces_engine_auto_for_submit_sh(tmp_path, monkeypatch):
     assert serve_pick.main(["resolve", "--model", str(model), "--engine", "auto"]) == 0
 
 
-def test_sglang_command_single_and_multi_node(tmp_path):
-    a = tmp_path / "ad"
-    a.mkdir()
-    (a / "adapter_config.json").write_text(json.dumps({"r": 16}))
-    cmd = serve_sglang.build_command("py", "/m/Q", str(a), 9100, tensor_parallel=2, max_model_len=8192)
-    assert cmd[:4] == ["py", "-m", "sglang.launch_server", "--model-path"] and cmd[cmd.index("--tp-size") + 1] == "2"
-    assert cmd[cmd.index("--lora-paths") + 1] == f"tuned={a}" and cmd[cmd.index("--context-length") + 1] == "8192" and "--nnodes" not in cmd
-    multi = serve_sglang.build_command("py", "/m/Q", None, 9100, tensor_parallel=8, nodes=4, node_rank=2, dist_addr="n1:5000")
-    assert multi[multi.index("--nnodes") + 1] == "4" and multi[multi.index("--node-rank") + 1] == "2" and multi[multi.index("--dist-init-addr") + 1] == "n1:5000"
-    with pytest.raises(serve_vllm.VllmError, match="address of the first node"):
-        serve_sglang.build_command("py", "/m", None, 1, nodes=2)
-
-
-def test_finding_sglang_and_the_install_hint(tmp_path):
-    py = tmp_path / "sglang" / "bin" / "python"
-    py.parent.mkdir(parents=True)
-    py.write_text("#!/bin/sh\n")
-    py.chmod(0o755)
-    assert serve_sglang.sglang_python({"BHASKERA_HOME": str(tmp_path)}) == str(py) and serve_sglang.available({"BHASKERA_SGLANG_PYTHON": str(py)})
-    assert not serve_sglang.available({}) and "install-sglang.sh" in serve_sglang.install_hint()
-    assert serve_sglang.run("/m", None, 8000, env={}) == 1
-
-
 def test_vllm_pipeline_parallel_uses_the_ray_backend():
     cmd = serve_vllm.build_command("py", "/m", None, 9001, tensor_parallel=2, pipeline_parallel=4)
     assert cmd[cmd.index("--pipeline-parallel-size") + 1] == "4" and cmd[cmd.index("--distributed-executor-backend") + 1] == "ray"
     assert "--pipeline-parallel-size" not in serve_vllm.build_command("py", "/m", None, 9001)
 
 
-def test_host_uses_the_tuned_model_name_it_is_given():
-    host = serve_vllm.VllmHost("http://x", True, tuned_model="base:tuned")
-    body = host.body({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "temperature": 0.0, "top_p": 1.0, "use_adapter": True})
-    assert body["model"] == "base:tuned"
-    assert host.body({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "temperature": 0.0, "top_p": 1.0, "use_adapter": False})["model"] == "base"
-
-
 def test_heads_must_divide_the_gpus_they_are_split_over():
-    assert serve_pick.split_problem(16, 8, "sglang") is None
-    msg = serve_pick.split_problem(16, 10, "sglang")
-    assert "16" in msg and "--tensor-parallel 8" in msg and "vllm" in msg
-    assert serve_pick.split_problem(0, 10, "vllm") is None                           # unknown heads: the engine decides
-    # SGLang over nodes: 40 heads over 2 GPUs a node; 3 nodes (6 GPUs) does not divide 40, 4 nodes (8) does
-    r = serve_pick.pick({**m(235), "heads": 40}, 8192, 1, gpus_per_node=2, gpu_mem_gb=80, shared_prefix=True, have=ALL)
-    assert r["engine"] == "vllm" or 40 % (2 * r["nodes"]) == 0
+    assert serve_pick.split_problem(16, 8) is None
+    msg = serve_pick.split_problem(16, 10)
+    assert "16" in msg and "--tensor-parallel 8" in msg and "vLLM" in msg
+    assert serve_pick.split_problem(0, 10) is None                           # unknown heads: the engine decides
 
 
 def test_thresholds_match_the_documented_32000_tokens():
@@ -146,18 +118,15 @@ def test_resolve_refuses_when_the_needed_engine_is_missing(tmp_path, monkeypatch
     model.mkdir()
     (model / "config.json").write_text(json.dumps({"num_hidden_layers": 94, "num_key_value_heads": 4, "num_attention_heads": 64, "hidden_size": 4096}))
     (model / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 470_000_000_000}}))
-    monkeypatch.setattr(serve_pick, "installed", lambda env=None: {"ray": True, "transformers": True, "vllm": False, "sglang": False})
+    monkeypatch.setattr(serve_pick, "installed", lambda env=None: {"ray": True, "transformers": True, "vllm": False})
     with pytest.raises(recommend.RecommendError, match="not installed"):
         serve_pick.resolve_args(["--model", str(model), "--engine", "auto"])
     assert "not installed" in capsys.readouterr().err
 
 
-def test_every_engine_takes_4bit_replicas_and_a_context_limit():
-    from bhaskera.launcher import serve_vllm, serve_sglang
+def test_vllm_takes_4bit_replicas_and_a_context_limit():
     v = serve_vllm.build_command("py", "/m", None, 9001, four_bit=True, replicas=2, max_model_len=8192)
     assert v[v.index("--quantization") + 1] == "bitsandbytes" and v[v.index("--data-parallel-size") + 1] == "2" and "--max-model-len" in v
-    g = serve_sglang.build_command("py", "/m", None, 9100, four_bit=True, replicas=3, max_model_len=8192)
-    assert g[g.index("--quantization") + 1] == "bitsandbytes" and g[g.index("--dp-size") + 1] == "3" and "--context-length" in g
     plain = serve_vllm.build_command("py", "/m", None, 9001)
     assert "--quantization" not in plain and "--data-parallel-size" not in plain
 
@@ -168,3 +137,78 @@ def test_the_context_limit_keeps_the_newest_part_of_the_prompt():
     assert fit_context(100, 1024, 4096) == (100, 1024)             # fits
     assert fit_context(5000, 1024, 4096) == (3072, 1024)           # too long: the oldest 1928 tokens are left out
     assert fit_context(10, 9000, 4096) == (10, 4086)               # the answer is shortened to fit
+
+
+# ---- the suggestion in the Start inference form ----
+def _model(folder, arch, size_gb, code="", **config):
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"architectures": [arch], "num_hidden_layers": 32, "num_attention_heads": 64, "num_key_value_heads": 8, "hidden_size": 4096,
+                                                    "torch_dtype": "bfloat16", **config}))
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": int(size_gb * 1e9)}}))
+    if code:
+        (folder / "modeling_own.py").write_text(code)
+    return str(folder)
+
+
+@pytest.fixture
+def vllm_env(tmp_path, monkeypatch):
+    """An installed vLLM that lists two models of its own and whose transformers knows one more."""
+    home = tmp_path / "vllm"
+    packages = home / "lib" / "python3.11" / "site-packages"
+    (packages / "vllm/model_executor/models").mkdir(parents=True)
+    (packages / "transformers/models/auto").mkdir(parents=True)
+    (packages / "vllm/model_executor/models/registry.py").write_text('{"ListedForCausalLM": 1, "ListedMoeForCausalLM": 2}')
+    (packages / "transformers/models/auto/modeling_auto.py").write_text('("known", "KnownForCausalLM")')
+    (home / "bin").mkdir()
+    (home / "bin" / "python").write_text("#!/bin/sh\n")
+    (home / "bin" / "python").chmod(0o755)
+    monkeypatch.setenv("BHASKERA_VLLM_PYTHON", str(home / "bin" / "python"))
+    return home
+
+
+def _profile(gpus=2, mem=80):
+    from bhaskera.launcher.cluster_profile import ClusterProfile
+    return ClusterProfile(gpus_per_node=gpus, gpu_mem_gb=mem)
+
+
+def test_which_models_the_installed_vllm_can_run(tmp_path, vllm_env, monkeypatch):
+    own = {"auto_map": {"AutoModel": "modeling_own.OwnModel"}}
+    closed = "class Base(PreTrainedModel):\n    x = 1\nclass OwnModel(Base):\n    pass\n"
+    opened = "class Base(PreTrainedModel):\n    _supports_attention_backend = True\nclass OwnModel(Base):\n    pass\n"
+    elsewhere = "class OwnModel(LlamaModel):\n    pass\n"
+    problem = serve_vllm.model_problem
+    assert problem(_model(tmp_path / "a", "ListedForCausalLM", 10)) is None
+    assert problem(_model(tmp_path / "b", "KnownForCausalLM", 10)) is None                   # through transformers
+    assert "NewForCausalLM" in problem(_model(tmp_path / "c", "NewForCausalLM", 10))
+    assert "does not support" in problem(_model(tmp_path / "d", "OwnForCausalLM", 10, closed, **own))
+    assert problem(_model(tmp_path / "e", "OwnForCausalLM", 10, opened, **own)) is None
+    assert problem(_model(tmp_path / "f", "OwnForCausalLM", 10, elsewhere, **own)) is None   # cannot tell: no claim
+    assert problem(str(tmp_path / "nothing")) is None
+    monkeypatch.delenv("BHASKERA_VLLM_PYTHON")
+    assert problem(str(tmp_path / "c"), {}) is None
+
+
+def test_the_suggestion_for_small_large_and_impossible_models(tmp_path, vllm_env):
+    small = serve_pick.advise(_model(tmp_path / "s", "ListedForCausalLM", 30), prof=_profile())
+    assert small["use"] == {"engine": "ray", "four_bit": False, "nodes": 1, "gpus": 1} and small["vllm"] == {"nodes": 1, "gpus": 1}
+    assert serve_pick.advise(str(tmp_path / "s"), share=True, prof=_profile())["use"]["engine"] == "vllm"
+    two = serve_pick.advise(_model(tmp_path / "t", "ListedForCausalLM", 100), prof=_profile())
+    assert two["use"]["gpus"] == 2 and two["use"]["nodes"] == 1
+    large = serve_pick.advise(_model(tmp_path / "l", "ListedForCausalLM", 212), prof=_profile())
+    assert large["ray"] is None and large["use"] == {"engine": "vllm", "four_bit": False, "nodes": 2, "gpus": 2}
+    assert large["ray_4bit"] == {"nodes": 1, "gpus": 1}
+    assert serve_pick.advise(str(tmp_path / "l"), prof=_profile(gpus=4))["use"]["nodes"] == 1
+    # too large for a node and unknown to vLLM: 4-bit when the experts can be quantised, else nothing
+    dense = serve_pick.advise(_model(tmp_path / "n", "NewForCausalLM", 212), prof=_profile())
+    assert dense["use"]["four_bit"] and dense["use"]["engine"] == "ray" and "NewForCausalLM" in dense["vllm_problem"]
+    moe = serve_pick.advise(_model(tmp_path / "m", "NewMoeForCausalLM", 212, num_experts=128), prof=_profile())
+    assert moe["use"] is None and moe["vllm"] is None
+    assert serve_pick.advise(str(tmp_path / "n"), share=True, prof=_profile())["use"] is None
+
+
+def test_auto_does_not_choose_vllm_for_a_model_it_cannot_run(tmp_path, vllm_env):
+    model = _model(tmp_path / "m", "NewForCausalLM", 30)
+    r = serve_pick.pick_for(model, None, 64_000, 1)
+    assert r["engine"] == "ray" and any("does not support this model" in w for w in r["warnings"])
+    with pytest.raises(recommend.RecommendError, match="does not support this model"):
+        serve_pick.resolve_args(["--model", _model(tmp_path / "big", "NewForCausalLM", 400), "--engine", "auto"])
