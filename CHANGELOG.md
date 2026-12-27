@@ -9,6 +9,13 @@ What changed for people who use ExaAI. The version stays 1.0.0, and each release
 **Fixes**
 - Jobs can run in a Slurm reservation: `./submit.sh --reservation <name> ...` (or `BHASKERA_RESERVATION`) and a Reservation field on the Start forms for training, inference and benchmarks.
 - Monitoring shows time per token (TPOT), 99th percentiles, people asking and a live 15-minute view (`bhaskera-gateway monitor --period live --watch 10`); shared models get more or fewer copies on other nodes, by hand or by themselves with traffic (Copies on the Inference and API access pages, `bhaskera-gateway scale`).
+- The Monitoring page stays quick when many people have it open: everybody who asks for the same view within 5 seconds gets the same answer, and only one of them works it out.
+- Each dashboard uses about 500 MB less memory on the login node: the page server no longer loads PyTorch and transformers, which it never used.
+- Expert parallelism works for MoE models bigger than a node's memory (Qwen3-235B-A22B, Mixtral-8x22B): every GPU reads only its own experts and the shared layers from the checkpoint files, instead of each loading the whole model on the CPU first. FSDP's sharded load now reads Mixtral checkpoints as well.
+- Expert parallelism trains the right model: DDP no longer copies rank 0's experts over every other GPU's own experts when it starts (the run trained, but with loss 4.9 instead of 0.7 on Qwen3-30B-A3B).
+- Expert parallelism no longer crashes with Liger on: Liger's fused MoE kernel stopped with a CUDA illegal memory access on each GPU's share of the experts, so it stays off when expert parallelism is on (Liger's other kernels are kept).
+- Context parallelism works with mixture-of-experts models (the router balance loss is computed over the whole sequence) and with every method but Pipeline: QLoRA + DDP, FSDP2, HSDP and expert parallelism.
+- Expert parallelism reads the checkpoint the same way for multimodal MoE models (Qwen3-VL-30B-A3B and the larger Qwen3-VL MoE models), which before ran out of host memory with EP 2 and 4. Their experts are stored with two axes swapped, and the sharded load now turns them round as it reads them, as transformers does. Blocks of stacked experts are read with plain file reads rather than through the memory map, which on a Lustre file system takes one GPU's share of Qwen3-VL-30B from over 40 minutes to about 2.
 
 - LoRA on Nemotron-H and other models with Mamba layers: the automatic targets leave out the Mamba out_proj and
   conv1d, which PEFT refuses, so training no longer stops while the adapters are set up.
