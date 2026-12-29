@@ -4,6 +4,21 @@ What changed for people who use ExaAI.
 
 ## [1.0.0]
 
+### Next
+
+**Fixes**
+- Long documents in chat: the chat window attaches text files (txt, md, csv, json, code, logs) and shows about how many
+  tokens each is; the chat server's text limit follows the model's context length instead of 20,000 characters; a max
+  context length longer than the model was trained for turns on YaRN (at most 4 times, for example Qwen3-14B at 128k).
+- vLLM loads models about three times faster from a parallel file system: a vLLM plugin reads the checkpoint files
+  whole, several at once (Qwen4-35B-A3B: weights in 59 s instead of 156 to 211 s). `BHASKERA_FAST_LOAD=0` turns it off.
+- Registered and downloaded data no longer disappears from the page when the first job started from it creates the
+  run folder's settings folder: what `~/.bhaskera` holds is brought in at that moment, not only when the dashboard starts.
+- Tokenised data now shows in the data list: a finished tokenize job registers its cache as
+  <source>-<model>-<sequence length>. Before, it only printed the cache path.
+- The Data page shows clean, split and tokenize jobs at the top while they wait or run, and says when one finishes
+  whether its data is in the list.
+
 ### 2026-12-27
 
 First release of ExaAI, built on [Bhaskera](https://github.com/dcll-iiitd/Bhaskera).
